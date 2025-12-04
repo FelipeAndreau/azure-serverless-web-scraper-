@@ -1,0 +1,168 @@
+import azure.functions as func
+import azure.durable_functions as df
+import logging
+import json
+from datetime import datetime
+
+app = df.DFApp(http_auth_level=func.AuthLevel.FUNCTION)
+
+# Orchestrator
+@app.orchestration_trigger(context_name="context")
+def scraping_orchestrator(context: df.DurableOrchestrationContext):
+    """
+    Orquestador principal que decide la estrategia de scraping
+    """
+    job_input = context.get_input()
+
+    # Estimar complejidad
+    estimated_pages = job_input.get('pages_count', 1)
+    requires_js = job_input.get('requires_javascript', False)
+    estimated_time = estimated_pages * 2  # 2 segundos por página (simplificado)
+
+    if requires_js:
+        estimated_time *= 3  # JavaScript es más lento
+
+    logging.info(f"Estimated time: {estimated_time}s for {estimated_pages} pages")
+
+    # Decisión de routing
+    if estimated_time < 600:  # < 10 minutos
+        # Path 1: Azure Function
+        result = yield context.call_activity(
+            "ExecuteQuickScrape",
+            job_input
+        )
+        result['execution_path'] = 'azure_function'
+    else:
+        # Path 2: Spot VM
+        result = yield context.call_activity(
+            "QueueHeavyJob",
+            job_input
+        )
+        result['execution_path'] = 'spot_vm'
+
+    return result
+
+
+# Activity: Quick scraping
+@app.activity_trigger(input_name="jobInput")
+def execute_quick_scrape(jobInput: dict):
+    """
+    Ejecuta scraping ligero directamente en Function
+    """
+    import requests
+    from bs4 import BeautifulSoup
+
+    url = jobInput.get('url')
+    max_pages = jobInput.get('pages_count', 1)
+
+    results = []
+    headers = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
+    }
+
+    for page in range(1, min(max_pages + 1, 50)):  # Max 50 páginas en Function
+        try:
+            page_url = f"{url}?page={page}" if '?' not in url else f"{url}&page={page}"
+            response = requests.get(page_url, timeout=30, headers=headers)
+            response.raise_for_status()
+
+            soup = BeautifulSoup(response.content, 'html.parser')
+
+            # Extraer datos (ejemplo genérico)
+            items = soup.select('.quote')  # Selector para quotes.toscrape.com
+            for item in items:
+                text_elem = item.select_one('.text')
+                author_elem = item.select_one('.author')
+                results.append({
+                    'text': text_elem.text.strip() if text_elem else None,
+                    'author': author_elem.text.strip() if author_elem else None,
+                    'page': page,
+                    'scraped_at': datetime.utcnow().isoformat()
+                })
+
+            logging.info(f"Scraped page {page}/{max_pages}")
+
+        except Exception as e:
+            logging.error(f"Error scraping page {page}: {str(e)}")
+            continue
+
+    return {
+        'status': 'completed',
+        'items_count': len(results),
+        'data': results[:100],  # Limitar output
+        'timestamp': datetime.utcnow().isoformat()
+    }
+
+
+# Activity: Queue heavy job
+@app.activity_trigger(input_name="jobInput")
+def queue_heavy_job(jobInput: dict):
+    """
+    Envía job pesado a Storage Queue para procesamiento en VM
+    """
+    from azure.storage.queue import QueueClient
+    import os
+    import uuid
+
+    connection_string = os.getenv('AzureWebJobsStorage')
+    queue_client = QueueClient.from_connection_string(
+        connection_string,
+        queue_name="heavy-scraping-jobs"
+    )
+
+    # Crear queue si no existe
+    try:
+        queue_client.create_queue()
+    except Exception:
+        pass  # Queue ya existe
+
+    # Generar job_id si no existe
+    if 'job_id' not in jobInput:
+        jobInput['job_id'] = str(uuid.uuid4())
+
+    # Enviar mensaje
+    message = json.dumps(jobInput)
+    queue_client.send_message(message)
+
+    logging.info(f"Job {jobInput['job_id']} queued for Spot VM processing")
+
+    return {
+        'status': 'queued',
+        'message': 'Job enviado a Spot VM queue',
+        'job_id': jobInput.get('job_id'),
+        'timestamp': datetime.utcnow().isoformat()
+    }
+
+
+# HTTP Starter
+@app.route(route="orchestrators/scraping", methods=["POST"])
+@app.durable_client_input(client_name="client")
+async def http_start(req: func.HttpRequest, client: df.DurableOrchestrationClient):
+    """
+    HTTP endpoint para iniciar el orchestrator
+    """
+    try:
+        body = req.get_json()
+
+        # Validar input
+        if 'url' not in body:
+            return func.HttpResponse(
+                json.dumps({"error": "URL is required"}),
+                status_code=400,
+                mimetype="application/json"
+            )
+
+        instance_id = await client.start_new("scraping_orchestrator", None, body)
+
+        logging.info(f"Started orchestration with ID = '{instance_id}'.")
+
+        response = client.create_check_status_response(req, instance_id)
+        return response
+
+    except Exception as e:
+        logging.error(f"Error starting orchestration: {str(e)}")
+        return func.HttpResponse(
+            json.dumps({"error": str(e)}),
+            status_code=500,
+            mimetype="application/json"
+        )

@@ -1,0 +1,9 @@
+# Example Terraform variables
+# Copy this file to terraform.tfvars and fill in your values
+
+project_name = "scraper"
+location     = "East US"
+
+# Optional: Customize VM settings if you enable spot_vm.tf
+# spot_vm_size = "Standard_B2s"
+# spot_vm_max_price = 0.02

@@ -1,0 +1,93 @@
+import azure.functions as func
+import logging
+import json
+import os
+
+app = func.FunctionApp()
+
+@app.blob_trigger(
+    arg_name="blob",
+    path="scraped-data/{job_id}/{filename}",
+    connection="AzureWebJobsStorage"
+)
+def process_scraped_data(blob: func.InputStream):
+    """
+    Trigger cuando se sube un blob con datos scraped
+    Procesa y limpia los datos antes de almacenarlos en SQL
+    """
+    logging.info(f"Processing blob: {blob.name}")
+
+    try:
+        # Read blob content
+        content = blob.read().decode('utf-8')
+        data = json.loads(content)
+
+        # Process and validate data
+        processed_items = []
+        for item in data:
+            if validate_item(item):
+                processed_items.append({
+                    'url': item.get('url', ''),
+                    'title': item.get('title', '')[:500],  # Truncate to 500 chars
+                    'timestamp': item.get('timestamp'),
+                    'content_length': item.get('text_length', 0),
+                    'job_id': extract_job_id_from_path(blob.name)
+                })
+
+        logging.info(f"Processed {len(processed_items)} items from {blob.name}")
+
+        # TODO: Insert into SQL Database
+        # For now, just log the processed data
+        # In production, connect to Azure SQL and insert the data
+
+        sql_connection_string = os.getenv('SQL_CONNECTION_STRING')
+        if sql_connection_string:
+            # import pyodbc
+            # insert_to_sql(processed_items, sql_connection_string)
+            logging.info("SQL connection string found, ready for database insertion")
+        else:
+            logging.warning("SQL_CONNECTION_STRING not set. Skipping database insertion.")
+
+    except json.JSONDecodeError as e:
+        logging.error(f"Invalid JSON in blob: {str(e)}")
+    except Exception as e:
+        logging.error(f"Error processing blob: {str(e)}")
+
+
+def validate_item(item: dict) -> bool:
+    """
+    Validate scraped item has required fields
+    """
+    required_fields = ['url', 'timestamp']
+    return all(field in item for field in required_fields)
+
+
+def extract_job_id_from_path(blob_path: str) -> str:
+    """
+    Extract job_id from blob path like: scraped-data/{job_id}/{filename}
+    """
+    parts = blob_path.split('/')
+    if len(parts) >= 2:
+        return parts[1]
+    return 'unknown'
+
+
+def insert_to_sql(items: list, connection_string: str):
+    """
+    Insert processed items into Azure SQL Database
+    """
+    # import pyodbc
+    # conn = pyodbc.connect(connection_string)
+    # cursor = conn.cursor()
+
+    # for item in items:
+    #     cursor.execute("""
+    #         INSERT INTO ScrapedData (url, title, timestamp, content_length, job_id)
+    #         VALUES (?, ?, ?, ?, ?)
+    #     """, item['url'], item['title'], item['timestamp'],
+    #          item['content_length'], item['job_id'])
+
+    # conn.commit()
+    # cursor.close()
+    # conn.close()
+    pass

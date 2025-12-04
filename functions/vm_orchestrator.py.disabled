@@ -1,0 +1,61 @@
+import azure.functions as func
+from azure.identity import DefaultAzureCredential
+from azure.mgmt.compute import ComputeManagementClient
+import os
+import logging
+import json
+
+app = func.FunctionApp()
+
+@app.queue_trigger(
+    arg_name="msg",
+    queue_name="heavy-scraping-jobs",
+    connection="AzureWebJobsStorage"
+)
+def vm_orchestrator(msg: func.QueueMessage):
+    """
+    Detecta job en queue y arranca Spot VM si está detenida
+    """
+    logging.info(f"New heavy job detected: {msg.get_body().decode('utf-8')}")
+
+    try:
+        subscription_id = os.getenv('AZURE_SUBSCRIPTION_ID')
+        resource_group = os.getenv('RESOURCE_GROUP_NAME')
+        vm_name = os.getenv('SPOT_VM_NAME', 'scraper-spot-vm')
+
+        if not subscription_id or not resource_group:
+            logging.error("Missing Azure configuration. Set AZURE_SUBSCRIPTION_ID and RESOURCE_GROUP_NAME")
+            return
+
+        credential = DefaultAzureCredential()
+        compute_client = ComputeManagementClient(credential, subscription_id)
+
+        # Check VM status
+        vm_instance = compute_client.virtual_machines.instance_view(resource_group, vm_name)
+
+        # Check power state
+        power_state = None
+        for status in vm_instance.statuses:
+            if status.code.startswith('PowerState/'):
+                power_state = status.code.split('/')[-1]
+                break
+
+        logging.info(f"VM {vm_name} current state: {power_state}")
+
+        if power_state in ['deallocated', 'stopped']:
+            logging.info("VM is deallocated/stopped. Starting VM...")
+
+            # Start VM
+            async_vm_start = compute_client.virtual_machines.begin_start(
+                resource_group,
+                vm_name
+            )
+            async_vm_start.wait()
+
+            logging.info("VM started successfully!")
+        else:
+            logging.info("VM is already running or starting")
+
+    except Exception as e:
+        logging.error(f"Error managing VM: {str(e)}")
+        raise

@@ -1,0 +1,133 @@
+# Random password for VM
+resource "random_password" "vm_password" {
+  length  = 16
+  special = true
+}
+
+# Virtual Network
+resource "azurerm_virtual_network" "main" {
+  name                = "${var.project_name}-vnet"
+  address_space       = ["10.0.0.0/16"]
+  location            = azurerm_resource_group.main.location
+  resource_group_name = azurerm_resource_group.main.name
+
+  tags = {
+    Environment = var.environment
+  }
+}
+
+# Subnet
+resource "azurerm_subnet" "main" {
+  name                 = "${var.project_name}-subnet"
+  resource_group_name  = azurerm_resource_group.main.name
+  virtual_network_name = azurerm_virtual_network.main.name
+  address_prefixes     = ["10.0.1.0/24"]
+}
+
+# Network Security Group
+resource "azurerm_network_security_group" "main" {
+  name                = "${var.project_name}-nsg"
+  location            = azurerm_resource_group.main.location
+  resource_group_name = azurerm_resource_group.main.name
+
+  security_rule {
+    name                       = "AllowSSH"
+    priority                   = 1001
+    direction                  = "Inbound"
+    access                     = "Allow"
+    protocol                   = "Tcp"
+    source_port_range          = "*"
+    destination_port_range     = "22"
+    source_address_prefix      = "*"
+    destination_address_prefix = "*"
+  }
+
+  tags = {
+    Environment = var.environment
+  }
+}
+
+# Public IP - Standard SKU (requerido para cuentas de estudiante)
+resource "azurerm_public_ip" "spot_vm" {
+  name                = "${var.project_name}-spot-vm-ip"
+  location            = azurerm_resource_group.main.location
+  resource_group_name = azurerm_resource_group.main.name
+  allocation_method   = "Static"  # Standard SKU requiere Static
+  sku                 = "Standard"
+
+  tags = {
+    Environment = var.environment
+  }
+}
+
+# Network Interface
+resource "azurerm_network_interface" "spot_vm" {
+  name                = "${var.project_name}-spot-vm-nic"
+  location            = azurerm_resource_group.main.location
+  resource_group_name = azurerm_resource_group.main.name
+
+  ip_configuration {
+    name                          = "internal"
+    subnet_id                     = azurerm_subnet.main.id
+    private_ip_address_allocation = "Dynamic"
+    public_ip_address_id          = azurerm_public_ip.spot_vm.id
+  }
+
+  tags = {
+    Environment = var.environment
+  }
+}
+
+# Associate NSG with NIC
+resource "azurerm_network_interface_security_group_association" "main" {
+  network_interface_id      = azurerm_network_interface.spot_vm.id
+  network_security_group_id = azurerm_network_security_group.main.id
+}
+
+# Spot VM
+resource "azurerm_linux_virtual_machine" "spot" {
+  name                = "${var.project_name}-spot-vm"
+  resource_group_name = azurerm_resource_group.main.name
+  location            = azurerm_resource_group.main.location
+  size                = "Standard_B2s"
+
+  # Spot configuration
+  priority        = "Spot"
+  eviction_policy = "Deallocate"
+  max_bid_price   = 0.02 # Max $0.02/hora (regular es ~$0.04)
+
+  admin_username                  = "azureuser"
+  disable_password_authentication = false
+  admin_password                  = random_password.vm_password.result
+
+  network_interface_ids = [
+    azurerm_network_interface.spot_vm.id,
+  ]
+
+  os_disk {
+    caching              = "ReadWrite"
+    storage_account_type = "Standard_LRS"
+    disk_size_gb         = 30
+  }
+
+  source_image_reference {
+    publisher = "Canonical"
+    offer     = "0001-com-ubuntu-server-jammy"
+    sku       = "22_04-lts"
+    version   = "latest"
+  }
+
+  # Custom script on startup
+  custom_data = base64encode(templatefile("${path.module}/scripts/cloud-init.sh", {
+    storage_connection_string = azurerm_storage_account.main.primary_connection_string
+  }))
+
+  identity {
+    type = "SystemAssigned"
+  }
+
+  tags = {
+    Environment = var.environment
+    Purpose     = "heavy-scraping"
+  }
+}

@@ -1,0 +1,15 @@
+# Azure Functions (includes Durable Functions from v1.11+)
+azure-functions>=1.18.0
+
+# Azure SDK
+azure-storage-queue>=12.9.0
+azure-storage-blob>=12.19.0
+azure-identity>=1.15.0
+
+# Web Scraping
+requests>=2.31.0
+beautifulsoup4>=4.12.0
+lxml>=4.9.0
+
+# Utilities
+python-dateutil>=2.8.0
